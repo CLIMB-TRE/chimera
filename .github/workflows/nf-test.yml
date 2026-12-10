@@ -28,7 +28,7 @@ jobs:
   nf-test-changes:
     name: nf-test-changes
     runs-on: # use GitHub runners
-      - "ubuntu-latest"
+      - "ubuntu-24.04" # ubuntu-latest (26.04) ships Java 25, unsupported by nf-test 0.9.2, and lacks libfuse3-3 for Apptainer
     outputs:
       shard: ${{ steps.set-shards.outputs.shard }}
       total_shards: ${{ steps.set-shards.outputs.total_shards }}
@@ -61,7 +61,7 @@ jobs:
     needs: [nf-test-changes]
     if: ${{ needs.nf-test-changes.outputs.total_shards != '0' }}
     runs-on: # use GitHub runners
-      - "ubuntu-latest"
+      - "ubuntu-24.04" # ubuntu-latest (26.04) ships Java 25, unsupported by nf-test 0.9.2, and lacks libfuse3-3 for Apptainer
     strategy:
       fail-fast: false
       matrix:
@@ -117,7 +117,7 @@ jobs:
     needs: [nf-test]
     if: always()
     runs-on: # use GitHub runners
-      - "ubuntu-latest"
+      - "ubuntu-24.04" # ubuntu-latest (26.04) ships Java 25, unsupported by nf-test 0.9.2, and lacks libfuse3-3 for Apptainer
     steps:
       - name: One or more tests failed (excluding latest-everything)
         if: ${{ contains(needs.*.result, 'failure') }}
