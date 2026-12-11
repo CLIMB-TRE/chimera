@@ -22,9 +22,6 @@
                 },
                 "SYLPH_PROFILE": {
                     "sylph": "0.7.0"
-                },
-                "Workflow": {
-                    "CLIMB-TRE/chimera": "v0.4.1"
                 }
             },
             [
@@ -46,10 +43,10 @@
                 "ont_test.alignment_report.tsv:md5,b7e7e90d08334eb5b206720562ded109"
             ]
         ],
-        "timestamp": "2026-08-31T08:31:41.491956",
+        "timestamp": "2026-12-11T13:48:36.201443",
         "meta": {
             "nf-test": "0.9.5",
-            "nextflow": "26.04.6"
+            "nextflow": "26.10.6"
         }
     }
 }

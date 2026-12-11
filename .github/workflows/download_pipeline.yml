@@ -10,7 +10,7 @@ on:
       testbranch:
         description: "The specific branch you wish to utilize for the test execution of nf-core pipelines download."
         required: true
-        default: "dev"
+        default: "main"
   pull_request:
     branches:
       - main
@@ -21,7 +21,7 @@ env:
 
 jobs:
   configure:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest (26.04) lacks libfuse3-3, needed to install Apptainer
     outputs:
       REPO_LOWERCASE: ${{ steps.get_repo_properties.outputs.REPO_LOWERCASE }}
       REPOTITLE_LOWERCASE: ${{ steps.get_repo_properties.outputs.REPOTITLE_LOWERCASE }}
@@ -32,10 +32,11 @@ jobs:
         run: |
           echo "REPO_LOWERCASE=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "REPOTITLE_LOWERCASE=$(basename ${GITHUB_REPOSITORY,,})" >> "$GITHUB_OUTPUT"
-          echo "REPO_BRANCH=${{ github.event.inputs.testbranch || 'dev' }}" >> "$GITHUB_OUTPUT"
+          # This repo has no dev branch: test the PR's head branch (must be a branch of this repo, not a fork)
+          echo "REPO_BRANCH=${{ github.event.inputs.testbranch || github.head_ref || 'main' }}" >> "$GITHUB_OUTPUT"
 
   download:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest (26.04) lacks libfuse3-3, needed to install Apptainer
     needs: configure
     steps:
       - name: Install Nextflow

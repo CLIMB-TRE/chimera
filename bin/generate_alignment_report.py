@@ -7,6 +7,8 @@ import sys
 import pysam
 import json
 import jsonschema
+from array import array
+from itertools import groupby, islice
 
 
 def generate_alignment_complexity(read: pysam.AlignedSegment) -> float:
@@ -29,7 +31,8 @@ def generate_alignment_complexity(read: pysam.AlignedSegment) -> float:
     if not seq or len(seq) < 2:
         return 0.0  # No sequence or too short to determine complexity
 
-    same_base_count = sum(1 for i in range(1, len(seq)) if seq[i] == seq[i - 1])
+    bases = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+    same_base_count = int(np.count_nonzero(bases[1:] == bases[:-1]))
     complexity = 1 - (same_base_count / (len(seq) - 1))
 
     return complexity
@@ -52,39 +55,79 @@ def generate_bam_stats(bam_file: str) -> dict:
     -------
     dict
         A dictionary where keys are reference names and values are stats dictionaries.
+
+    Notes
+    -----
+    The BAM must be coordinate-sorted (as produced by the pipeline). This allows a single
+    streaming pass in which each reference's per-read values are summarised and discarded as
+    soon as the next reference starts, duplicates are counted per start position, and the
+    unplaced unmapped reads at the end of the file are never read. A BAM whose header is not
+    SO:coordinate, or whose records are out of order, is rejected.
     """
-    stats_dict = {}
-    read_ref_map = {}
 
     bam = pysam.AlignmentFile(bam_file, "rb")
 
+    sort_order = bam.header.to_dict().get("HD", {}).get("SO")
+    if sort_order != "coordinate":
+        print(
+            f"ERROR: BAM {bam_file} must be coordinate-sorted (header SO:{sort_order}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    ref_names = bam.references
+    out_stats = {}
+    # query name -> reference id it aligned to, or -1 if it aligned to more than one reference
+    query_ref = {}
+
+    order_rid = -1  # last (reference_id, reference_start) seen, for the sort-order check
+    order_start = -1
+    stats = None  # accumulators for the current reference (created on its first mapped read)
+    stats_rid = -1
+
     for read in bam:
+        rid = read.reference_id
+        if rid < 0:
+            # Unplaced reads sort to the end of a coordinate-sorted BAM, so nothing mapped follows.
+            break
+
+        start = read.reference_start
+        if rid != order_rid:
+            if rid < order_rid:
+                print(f"ERROR: BAM {bam_file} is not coordinate-sorted.", file=sys.stderr)
+                sys.exit(1)
+            order_rid = rid
+            if stats is not None:
+                out_stats[ref_names[stats_rid]] = _summarise_ref_stats(stats)
+                stats = None
+        elif start < order_start:
+            print(f"ERROR: BAM {bam_file} is not coordinate-sorted.", file=sys.stderr)
+            sys.exit(1)
+        order_start = start
+
         if read.is_unmapped:
             continue
 
-        ref_name = bam.get_reference_name(read.reference_id)
-
-        stats_dict.setdefault(
-            ref_name,
-            {
-                "identities": [],
-                "alignment_lengths": [],
-                "read_lengths": [],
-                "alignment_proportions": [],
-                "alignment_complexities": [],
-                "start_end_positions": {},
+        if stats is None:
+            stats_rid = rid
+            stats = {
+                "identities": array("d"),
+                "alignment_length_total": 0,
+                "read_length_total": 0,
+                "alignment_proportions": array("d"),
+                "alignment_complexities": array("d"),
+                "duplicates": 0,
+                "dup_start": -1,  # reference_start of the reads in dup_end_counts
+                "dup_end_counts": {},  # reference_end -> count, for reads starting at dup_start
                 "num_reads": 0,
                 "forward_reads": 0,
-                "unique_mappers": 0,
-            },
-        )
-        stats_dict[ref_name]["num_reads"] += 1
+            }
+        stats["num_reads"] += 1
 
         try:
             nm_tag = int(read.get_tag("NM"))
         except Exception:
-            print("NM tag not found for read, exiting:")
-            print(read)
+            print(f"NM tag not found for read, exiting:\n{read}", file=sys.stderr)
             sys.exit(1)
 
         try:
@@ -94,30 +137,36 @@ def generate_bam_stats(bam_file: str) -> dict:
                     f"Skipping read {read.query_name} with zero-length alignment (no SEQ present)",
                     file=sys.stderr,
                 )
-                stats_dict[ref_name]["num_reads"] -= 1
+                stats["num_reads"] -= 1
                 continue
 
-            read_ref_map.setdefault(read.query_name, set())
-            read_ref_map[read.query_name].add(ref_name)
+            query_name = read.query_name
+            seen_rid = query_ref.get(query_name)
+            if seen_rid is None:
+                query_ref[query_name] = stats_rid
+            elif seen_rid != stats_rid:
+                query_ref[query_name] = -1
 
             identity = ((aln_length - nm_tag) / aln_length) * 100
 
-            start_end_tuple = (read.reference_start, read.reference_end)
-            stats_dict[ref_name]["start_end_positions"].setdefault(start_end_tuple, 0)
-            stats_dict[ref_name]["start_end_positions"][start_end_tuple] += 1
+            # Reads sharing a start position are contiguous, so duplicates (identical start
+            # and end) only need tracking for one start position at a time.
+            if start != stats["dup_start"]:
+                _flush_duplicates(stats)
+                stats["dup_start"] = start
+            dup_end_counts = stats["dup_end_counts"]
+            end = read.reference_end
+            dup_end_counts[end] = dup_end_counts.get(end, 0) + 1
 
-            stats_dict[ref_name]["identities"].append(identity)
-            stats_dict[ref_name]["alignment_lengths"].append(aln_length)
-            stats_dict[ref_name]["read_lengths"].append(read.infer_read_length())
-            stats_dict[ref_name]["alignment_proportions"].append(
-                aln_length / read.infer_read_length()
-            )
-            stats_dict[ref_name]["alignment_complexities"].append(
-                generate_alignment_complexity(read)
-            )
+            read_length = read.infer_read_length()
+            stats["identities"].append(identity)
+            stats["alignment_length_total"] += aln_length
+            stats["read_length_total"] += read_length
+            stats["alignment_proportions"].append(aln_length / read_length)
+            stats["alignment_complexities"].append(generate_alignment_complexity(read))
 
             if not read.is_reverse:
-                stats_dict[ref_name]["forward_reads"] += 1
+                stats["forward_reads"] += 1
 
         except Exception as e:
             print(f"Error processing read:\n{read}\nError: {e}", file=sys.stderr)
@@ -125,48 +174,84 @@ def generate_bam_stats(bam_file: str) -> dict:
 
     bam.close()
 
-    out_stats = {}
+    if stats is not None:
+        out_stats[ref_names[stats_rid]] = _summarise_ref_stats(stats)
 
-    for read_name in read_ref_map:
-        if len(read_ref_map[read_name]) == 1:
-            unique_ref = next(iter(read_ref_map[read_name]))
-            stats_dict[unique_ref]["unique_mappers"] += 1
+    unique_mappers = {}
+    for rid in query_ref.values():
+        if rid >= 0:
+            unique_mappers[rid] = unique_mappers.get(rid, 0) + 1
+    del query_ref
 
-    for ref in stats_dict:
-        stats = stats_dict[ref]
-        duplicates = sum(x for x in stats["start_end_positions"].values() if x > 1)
-        if duplicates > 0:
-            duplication_rate = round(
-                (duplicates / stats["num_reads"] * 100),
-                2,
-            )
-        else:
-            duplication_rate = 0
-
-        mean_identity = round(np.mean(stats["identities"]), 2)
-        mean_aln_length = round(np.mean(stats["alignment_lengths"]), 2)
-        forward_proportion = round(
-            stats["forward_reads"] / stats["num_reads"],
-            2,
-        )
-
-        out_stats[ref] = {
-            "num_reads": stats["num_reads"],
-            "mean_identity": mean_identity if mean_identity > 0 else 0,
-            "duplication_rate": duplication_rate if duplication_rate > 0 else 0,
-            "mean_aln_length": mean_aln_length if mean_aln_length > 0 else 0,
-            "forward_proportion": forward_proportion if forward_proportion > 0 else 0,
-            "uniquely_mapped_reads": stats["unique_mappers"],
-            "mean_read_length": round(np.mean(stats["read_lengths"]), 2),
-            "mean_alignment_proportion": round(
-                np.mean(stats["alignment_proportions"]), 2
-            ),
-            "mean_alignment_complexity": round(
-                np.mean(stats["alignment_complexities"]), 2
-            ),
-        }
+    for rid, name in enumerate(ref_names):
+        if name in out_stats:
+            out_stats[name]["uniquely_mapped_reads"] = unique_mappers.get(rid, 0)
 
     return out_stats
+
+
+def _flush_duplicates(stats: dict) -> None:
+    """Add duplicate reads at the current start position to the running total, then reset."""
+    stats["duplicates"] += sum(x for x in stats["dup_end_counts"].values() if x > 1)
+    stats["dup_end_counts"] = {}
+
+
+def _summarise_ref_stats(stats: dict) -> dict:
+    """Reduce one reference's accumulated per-read values to its summary statistics."""
+    _flush_duplicates(stats)
+
+    if stats["num_reads"] == 0:
+        # Every read on this reference was skipped (zero-length alignments), so there is
+        # nothing to average: report zeros rather than dividing by zero.
+        return {
+            "num_reads": 0,
+            "mean_identity": 0,
+            "duplication_rate": 0,
+            "mean_aln_length": 0,
+            "forward_proportion": 0,
+            "uniquely_mapped_reads": 0,
+            "mean_read_length": 0,
+            "mean_alignment_proportion": 0,
+            "mean_alignment_complexity": 0,
+        }
+
+    duplicates = stats["duplicates"]
+    if duplicates > 0:
+        duplication_rate = round(
+            (duplicates / stats["num_reads"] * 100),
+            2,
+        )
+    else:
+        duplication_rate = 0
+
+    # Integer sums divided as np.float64 give exactly np.mean() of the per-read values, and
+    # keep numpy's round() behaviour (which differs from Python's float round() at ties).
+    mean_identity = round(np.mean(np.asarray(stats["identities"])), 2)
+    mean_aln_length = round(
+        np.float64(stats["alignment_length_total"]) / stats["num_reads"], 2
+    )
+    forward_proportion = round(
+        stats["forward_reads"] / stats["num_reads"],
+        2,
+    )
+
+    return {
+        "num_reads": stats["num_reads"],
+        "mean_identity": mean_identity if mean_identity > 0 else 0,
+        "duplication_rate": duplication_rate if duplication_rate > 0 else 0,
+        "mean_aln_length": mean_aln_length if mean_aln_length > 0 else 0,
+        "forward_proportion": forward_proportion if forward_proportion > 0 else 0,
+        "uniquely_mapped_reads": 0,
+        "mean_read_length": round(
+            np.float64(stats["read_length_total"]) / stats["num_reads"], 2
+        ),
+        "mean_alignment_proportion": round(
+            np.mean(np.asarray(stats["alignment_proportions"])), 2
+        ),
+        "mean_alignment_complexity": round(
+            np.mean(np.asarray(stats["alignment_complexities"])), 2
+        ),
+    }
 
 
 def coverage_evenness(coverage: np.ndarray, num_points: int = 1000) -> int:
@@ -198,8 +283,11 @@ def coverage_evenness(coverage: np.ndarray, num_points: int = 1000) -> int:
     # Build thresholds between 0 and 1
     i_values = np.linspace(0, 1, num_points)
 
-    # For each threshold i, compute fraction of bases >= i
-    F_values = np.array([(norm_cov >= i).mean() for i in i_values])
+    # For each threshold i, compute fraction of bases >= i. With the values sorted, the number
+    # of bases >= i is n minus the index of the first value >= i.
+    norm_cov.sort()
+    n = len(norm_cov)
+    F_values = (n - np.searchsorted(norm_cov, i_values, side="left")) / n
 
     # Integrate F(i) over [0,1] using trapezoidal rule
     integral = np.trapezoid(F_values, i_values)
@@ -210,43 +298,63 @@ def coverage_evenness(coverage: np.ndarray, num_points: int = 1000) -> int:
     return E
 
 
-def depth_tsv_to_np_arrays(depth_tsv: str) -> dict:
+DEPTH_PARSE_CHUNK_LINES = 200_000
+
+
+def iter_depth_arrays(depth_tsv: str):
     """
-    Read a depth TSV file and return positions and coverage
+    Read a depth TSV file one reference at a time, yielding its per-base coverage.
 
     Parameters
     ----------
     depth_tsv : str
         Path to the depth TSV file. The file should have three columns: reference name, position (1-based), and coverage. As produced by `samtools depth` with `-a` so that 0 depth positions are included.
+        Each reference's lines must be contiguous, as samtools depth writes them.
 
-    Returns
-    -------
-    dict
-        A dictionary where keys are reference names and values 1d numpy arrays of coverage values.
+    Yields
+    ------
+    tuple[str, np.ndarray]
+        Reference name and a 1d array of coverage values, indexed by 0-based position and running to the
+        highest position listed for that reference. Only one reference's array is held at a time.
     """
 
-    depth_dict = {}
-    depth_arrays = {}
+    seen_refs = set()
 
     with open(depth_tsv, "r") as f:
-        for line in f:
-            ref, pos, cov = line.strip().split("\t")
-            pos = int(pos) - 1  # Convert to 0-based index
-            cov = int(cov)
+        for ref, lines in groupby(f, key=lambda line: line.split("\t", 1)[0]):
+            if ref in seen_refs:
+                print(
+                    f"ERROR: Reference {ref} is not contiguous in depth TSV {depth_tsv}.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            seen_refs.add(ref)
 
-            depth_dict.setdefault(ref, [])
+            # Parse in bounded chunks so a long reference never holds all its lines as strings.
+            chunks = []
+            while True:
+                chunk = list(islice(lines, DEPTH_PARSE_CHUNK_LINES))
+                if not chunk:
+                    break
+                chunks.append(
+                    np.loadtxt(
+                        chunk,
+                        dtype=np.int64,
+                        delimiter="\t",
+                        usecols=(1, 2),
+                        comments=None,
+                        ndmin=2,
+                    )
+                )
+            pos_cov = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+            del chunks
 
-            # Extend the list to the current position if necessary
-            while len(depth_dict[ref]) <= pos:
-                depth_dict[ref].append(0.0)
+            positions = pos_cov[:, 0]
+            coverage = np.zeros(positions.max(), dtype=np.int64)
+            coverage[positions - 1] = pos_cov[:, 1]  # Convert to 0-based index
+            del pos_cov, positions
 
-            depth_dict[ref][pos] = cov
-
-    # Convert lists to numpy arrays
-    for ref in depth_dict:
-        depth_arrays[ref] = np.array(depth_dict[ref])
-
-    return depth_arrays
+            yield ref, coverage
 
 
 
@@ -272,7 +380,7 @@ def alignment_stats(depth_array: np.ndarray, num_reads: int) -> dict:
     return stats
 
 
-def reference_metadata_parser(database_metadata: str) -> dict:
+def reference_metadata_parser(database_metadata: str, keep_accessions=None) -> dict:
     """
     Parse a database metadata TSV file and return a dictionary with reference information.
 
@@ -280,6 +388,9 @@ def reference_metadata_parser(database_metadata: str) -> dict:
     ----------
     database_metadata : str
         Path to the database metadata TSV file.
+    keep_accessions : container of str, optional
+        If given, only rows whose unique_accession is in it are kept, so memory does not
+        scale with the size of the database.
 
     Returns
     -------
@@ -291,7 +402,9 @@ def reference_metadata_parser(database_metadata: str) -> dict:
     with open(database_metadata, "r") as f:
         reader = csv.DictReader(f, delimiter="\t")
         for row in reader:
-            metadata_dict[row["unique_accession"]] = row
+            accession = row["unique_accession"]
+            if keep_accessions is None or accession in keep_accessions:
+                metadata_dict[accession] = row
 
     return metadata_dict
 
@@ -390,18 +503,23 @@ def total_score_category(record: dict, scoring_matrix: dict) -> str:
 
 def run(args):
 
-    depth_arrays = depth_tsv_to_np_arrays(args.depth_tsv)
-    reference_metadata = reference_metadata_parser(args.database_metadata)
     bam_stats = generate_bam_stats(args.bam)
+    reference_metadata = reference_metadata_parser(
+        args.database_metadata, keep_accessions=bam_stats
+    )
 
     ref_stat_rows = []
 
-    for ref in depth_arrays:
+    for ref, depth_array in iter_depth_arrays(args.depth_tsv):
         if ref not in bam_stats:
-            print(f"ERROR: Reference {ref} found in depth TSV but not in BAM stats.")
+            print(
+                f"ERROR: Reference {ref} found in depth TSV but not in BAM stats.",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
-        stats = alignment_stats(depth_arrays[ref], bam_stats[ref]["num_reads"])
+        stats = alignment_stats(depth_array, bam_stats[ref]["num_reads"])
+        del depth_array
         stats["unique_accession"] = ref
         stats["taxon_id"] = reference_metadata[ref]["taxon_id"]
         stats["human_readable"] = reference_metadata[ref]["human_readable"]
