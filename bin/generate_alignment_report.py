@@ -127,8 +127,7 @@ def generate_bam_stats(bam_file: str) -> dict:
         try:
             nm_tag = int(read.get_tag("NM"))
         except Exception:
-            print("NM tag not found for read, exiting:")
-            print(read)
+            print(f"NM tag not found for read, exiting:\n{read}", file=sys.stderr)
             sys.exit(1)
 
         try:
@@ -200,6 +199,21 @@ def _flush_duplicates(stats: dict) -> None:
 def _summarise_ref_stats(stats: dict) -> dict:
     """Reduce one reference's accumulated per-read values to its summary statistics."""
     _flush_duplicates(stats)
+
+    if stats["num_reads"] == 0:
+        # Every read on this reference was skipped (zero-length alignments), so there is
+        # nothing to average: report zeros rather than dividing by zero.
+        return {
+            "num_reads": 0,
+            "mean_identity": 0,
+            "duplication_rate": 0,
+            "mean_aln_length": 0,
+            "forward_proportion": 0,
+            "uniquely_mapped_reads": 0,
+            "mean_read_length": 0,
+            "mean_alignment_proportion": 0,
+            "mean_alignment_complexity": 0,
+        }
 
     duplicates = stats["duplicates"]
     if duplicates > 0:
@@ -498,7 +512,10 @@ def run(args):
 
     for ref, depth_array in iter_depth_arrays(args.depth_tsv):
         if ref not in bam_stats:
-            print(f"ERROR: Reference {ref} found in depth TSV but not in BAM stats.")
+            print(
+                f"ERROR: Reference {ref} found in depth TSV but not in BAM stats.",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
         stats = alignment_stats(depth_array, bam_stats[ref]["num_reads"])
